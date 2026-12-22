@@ -4,7 +4,9 @@
     "PREFIX": "nsh-"
   },
   "files": [
+    "migration/keep-ids.mjs",
     "sheet/collapse.mjs",
+    "sheet/inject.mjs",
     "sheet/kit.css"
   ]
 }

@@ -1,49 +1,51 @@
 /*
  * Dialog Hooks
  *
- * Wraps ActionUse.prototype.createAttackDialog to fire custom hooks
- * around the PF1 attack dialog:
+ * Fires three awaited hooks around PF1's attack dialog (ActionUse#promptUse):
  *  - pf1PreAttackDialog(actionUse, promises)
- *  - pf1AttackDialogResolved(actionUse, formData, promises)
- *  - pf1PostAttackDialog(actionUse, formData, promises)
+ *  - pf1AttackDialogResolved(actionUse, config, promises)
+ *  - pf1PostAttackDialog(actionUse, config, promises)
  *
- * These fire immediately before the attack dialog opens and immediately
- * after it closes (before alterRollData runs in ActionUse.process).
+ * `config` is the live `actionUse.shared.config`: the options PF1 will apply
+ * (powerAttack, haste, areaTemplate, dice...). It is always filled, also when the
+ * dialog was skipped. Change it in place; never replace it.
  *
- * They also fire when the dialog is skipped entirely (shift-click, the
- * "skip action prompt" setting, or `skipDialog: true`). ActionUse.process only
- * calls createAttackDialog when its own skipDialog option is false, so a
- * wrapper on ActionUse.process moves that skip onto `shared.skipDialog` — which
- * this wrapper honors *after* the hooks have run. process() reads the option
- * nowhere else, so nothing but the hook timing changes.
+ * PF1 v12 has no awaited hook before its dialog, which is why these stay. The
+ * `promises` array lets async handlers push promises that are awaited (all of
+ * them, settled) before the use continues. Sync handlers can ignore it.
  *
- * The `promises` array allows async handlers to push promises that will
- * be awaited before the wrapper continues, ensuring all modifications
- * complete before the form data is consumed by alterRollData or other modules.
+ * They also fire when the dialog is skipped (shift-click, the "skip action
+ * prompt" setting, or `skipDialog: true`). PF1's process() calls promptUse only
+ * when the dialog will show, so the generateAttacks wrapper, which runs right
+ * before that check, lets it through and remembers the skip; the promptUse
+ * wrapper puts the option back before anything else reads it and honors the
+ * skip after the pre hook.
  *
- * Sync handlers can simply ignore the extra argument.
+ * Pre-Activate API (on `shared`, i.e. actionUse.shared):
+ *  - shared.reject = true      Cancels the use. No dialog, nothing spent.
+ *  - shared.skipDialog = true  Skips the dialog; the use continues with defaults.
+ *                              On a skipped use it is already true; setting it
+ *                              false there shows the dialog after all.
  *
- * Pre-Activate Script Call API (via shared object):
- *  - shared.reject = true     Cancels the action entirely. The attack dialog
- *                              is never shown, createAttackDialog returns null,
- *                              and ActionUse.process() aborts.
- *  - shared.skipDialog = true  Skips the attack dialog but continues the action.
- *                              createAttackDialog returns an empty form object
- *                              and ActionUse.process() proceeds with defaults.
- *
- * Between the two, once the form is known:
- *  - pf1AttackDialogResolved(actionUse, formData, promises)
- *    Fires before pf1PostAttackDialog. Setting shared.reject here aborts the
- *    action the same way the dialog's close button does: no Pre-Use, no charge
- *    deduction, no card. A module that defers a use to a later point splits it
- *    here, with the options chosen but nothing yet spent or rolled.
+ * pf1AttackDialogResolved fires before pf1PostAttackDialog. Setting
+ * shared.reject there aborts the use the way closing the dialog does: no
+ * Pre-Use, no charge deduction, no card. A module that defers a use splits it
+ * here, with the options chosen but nothing yet spent or rolled.
  *
  * Resuming a use whose options were chosen earlier:
- *  - shared.resumeForm = {...}  Set before the dialog would open (e.g. from
- *                              pf1CreateActionUse). Skips pf1PreAttackDialog,
- *                              the dialog and pf1AttackDialogResolved, then
- *                              fires pf1PostAttackDialog with a copy of the form.
- *                              Pre-Activate does not run again; Pre-Use does.
+ *  - shared.resumeConfig = {...}  A copy of a previous use's shared.config, set
+ *                              by `pf1.action.init` at the latest. It is copied
+ *                              into shared.config before PF1 builds the attacks
+ *                              (haste, Rapid Shot and Manyshot come from it).
+ *                              pf1PreAttackDialog, the dialog and
+ *                              pf1AttackDialogResolved are skipped;
+ *                              pf1PostAttackDialog fires, so Pre-Use runs again
+ *                              and Pre-Activate does not. Ammo picked in a
+ *                              dialog lives on the attacks, not in the config.
+ *
+ * pf1-sequential-attacks: the hooks fire once, on the use whose options it captures. Its rolls
+ * of single attacks repeat those options, and its Edit Options and preset dialogs use nothing,
+ * so none of them fires here.
  */
 
 (() => {
@@ -51,43 +53,25 @@
 
 const MODULE_ID = "pf1-new-script-hooks";
 
+/** @type {WeakMap<ActionUse, {skip: boolean, original: boolean|undefined}>} */
+const pending = new WeakMap();
+
 Hooks.once("ready", () => {
   if (!game.modules.get("lib-wrapper")?.active) {
     console.warn(`${MODULE_ID} | libWrapper is required. Feature disabled.`);
     return;
   }
 
-  libWrapper.register(
-    MODULE_ID,
-    "pf1.actionUse.ActionUse.prototype.createAttackDialog",
-    createAttackDialogWrapper,
-    "MIXED"
-  );
+  libWrapper.register(MODULE_ID, "pf1.components.ActionUse.prototype.generateAttacks", generateAttacksWrapper, "WRAPPER");
+  libWrapper.register(MODULE_ID, "pf1.components.ActionUse.prototype.promptUse", promptUseWrapper, "MIXED");
 
-  libWrapper.register(MODULE_ID, "pf1.actionUse.ActionUse.prototype.process", processWrapper, "WRAPPER");
-
-  console.log(`${MODULE_ID} | Dialog hooks wrapper registered.`);
+  console.log(`${MODULE_ID} | Dialog hooks registered.`);
 });
 
-/**
- * Ensure createAttackDialog is always reached, so the hooks fire even when the
- * dialog itself is suppressed.
- *
- * @this {ActionUse}
- * @param {Function} wrapped - Wrapped function
- * @param {...*} args - Wrapped arguments
- * @returns {Promise<*>} - Wrapped result
- */
-async function processWrapper(wrapped, ...args) {
-  const options = args[0];
-  if (options?.skipDialog) {
-    // shared.skipDialog already carries the same value (ItemPF#use puts it
-    // there), but set it explicitly so any other caller behaves the same.
-    this.shared.skipDialog = true;
-    args[0] = { ...options, skipDialog: false };
-  }
-
-  return wrapped(...args);
+/** A use pf1-sequential-attacks makes from options already chosen, or only to choose some. */
+function isSequencePart(actionUse) {
+  const marker = actionUse.shared.useOptions.sequentialAttacks;
+  return !!(marker?.step || marker?.edit || marker?.preset);
 }
 
 /** Fire a hook with a promises array and await what its listeners pushed. */
@@ -98,57 +82,86 @@ async function fireAwaited(hookName, ...args) {
   } catch (err) {
     console.error(`${MODULE_ID} | Error in ${hookName} hook:`, err);
   }
-  if (promises.length) {
-    await Promise.all(promises);
+  if (!promises.length) return;
+  for (const outcome of await Promise.allSettled(promises)) {
+    if (outcome.status === "rejected") console.error(`${MODULE_ID} | A ${hookName} listener failed:`, outcome.reason);
   }
 }
 
 /**
- * Show the dialog (or skip it) with the pre hook and the resolved hook around it.
+ * Last step before process() decides whether to prompt. Applies a resumed
+ * config first, then steers process() into promptUse even for a skipped use.
+ * In process() the two calls are adjacent, so nothing else sees the change.
  *
  * @this {ActionUse}
- * @returns {Promise<object|null>} The form, or null when the action is cancelled.
  */
-async function chooseForm(wrapped, args) {
-  const shared = this.shared;
-
-  await fireAwaited("pf1PreAttackDialog", this);
-
-  // Cancel: preActivate script set shared.reject — abort without showing dialog
-  if (shared.reject) {
-    console.log(`${MODULE_ID} | Action cancelled by preActivate script call.`);
-    return null;
-  }
-
-  let form;
-
-  // Skip dialog: requested by the caller or by a preActivate script — continue
-  // with defaults, but still run the post hooks so preUse gets its turn.
-  if (shared.skipDialog) {
-    form = {};
-  }
-  // Normal path
-  else {
-    form = await wrapped(...args);
-    if (!form) return form; // Dialog closed/cancelled by the user
-  }
-
-  await fireAwaited("pf1AttackDialogResolved", this, form);
-  if (shared.reject) return null;
-
-  return form;
+function generateAttacksWrapper(wrapped, ...args) {
+  if (isSequencePart(this)) return wrapped(...args);
+  const { shared } = this;
+  if (shared.resumeConfig) Object.assign(shared.config, foundry.utils.deepClone(shared.resumeConfig));
+  const result = wrapped(...args);
+  pending.set(this, { skip: !this._shouldShowDialog, original: shared.useOptions.skipDialog });
+  shared.useOptions.skipDialog = false;
+  return result;
 }
 
-async function createAttackDialogWrapper(wrapped, ...args) {
-  // A resumed use already chose its options; Pre-Activate and the dialog are not repeated.
-  // Copied, because alterRollData fills defaults into the form it is given.
-  const resumed = this.shared.resumeForm;
-  const form = resumed ? foundry.utils.deepClone(resumed) : await chooseForm.call(this, wrapped, args);
-  if (!form) return form;
+/**
+ * A listener or script asked to skip a dialog PF1 meant to show. Make the rest
+ * of the use behave as a skipped one: applyConfig reads the option for attack
+ * selection and ammo, and the constructor prepared a full attack and the
+ * template choice for a dialog.
+ *
+ * @param {ActionUse} actionUse
+ */
+function lateSkip(actionUse) {
+  const { shared, action } = actionUse;
+  shared.useOptions.skipDialog = true;
+  if (shared.useOptions.fullAttack === false) shared.config.fullAttack = false;
+  // PF1 applies its quick-roll template setting only to uses skipped from the start
+  // (constructor). Apply it here too, unless the caller passed `areaTemplate` or a
+  // listener already turned the template off.
+  const callerChose = typeof shared.useOptions.areaTemplate === "boolean";
+  if (action.hasTemplate && shared.config.areaTemplate === true && !callerChose) {
+    shared.config.areaTemplate = game.settings.get("pf1", "placeMeasureTemplateOnQuickRolls");
+  }
+}
 
-  await fireAwaited("pf1PostAttackDialog", this, form);
+/**
+ * @this {ActionUse}
+ * @returns {Promise<boolean>} False cancels the use, as PF1's own result does.
+ */
+async function promptUseWrapper(wrapped, ...args) {
+  if (isSequencePart(this)) return wrapped(...args);
+  const { shared } = this;
+  const entry = pending.get(this);
+  pending.delete(this);
+  // Put the caller's option back before applyConfig reads it.
+  if (entry) shared.useOptions.skipDialog = entry.original;
+  const skipped = entry?.skip === true;
 
-  return form;
+  if (!shared.resumeConfig) {
+    if (skipped) shared.skipDialog = true;
+
+    await fireAwaited("pf1PreAttackDialog", this);
+    if (shared.reject) {
+      console.log(`${MODULE_ID} | Use cancelled by a Pre-Activate script or listener.`);
+      return false;
+    }
+
+    if (shared.skipDialog) {
+      if (!skipped) lateSkip(this);
+    } else {
+      // A listener cleared the skip: the dialog shows, and the use counts as prompted.
+      if (skipped) shared.useOptions.skipDialog = false;
+      if ((await wrapped(...args)) === false) return false;
+    }
+
+    await fireAwaited("pf1AttackDialogResolved", this, shared.config);
+    if (shared.reject) return false;
+  }
+
+  await fireAwaited("pf1PostAttackDialog", this, shared.config);
+  return !shared.reject;
 }
 
 })();

@@ -12,7 +12,7 @@
  * Timing: `deleteItem` fires *after* the item has been removed from the actor's
  * collection. The in-memory item document handed to the hook is detached but
  * fully readable — its `.parent` (actor), `system.scriptCalls`, and flags are
- * all still intact, so `executeScriptCalls` and the item/actor/token context it
+ * all still intact, so the script runner and the item/actor/token context it
  * derives work exactly as they do in the create hook. A script that recounts the
  * actor's remaining items will see the post-removal state (the deleted item is
  * already gone from the collection).
@@ -30,6 +30,8 @@
  * register the id when the actor is (pre)deleted and release it on the next tick,
  * after that batch has drained but before any later manual deletion.
  */
+
+import { runCategory } from "./action-script-calls.mjs";
 
 (() => {
 "use strict";
@@ -59,13 +61,13 @@ Hooks.on("deleteItem", (item, options, userId) => {
   if (game.user.id !== userId) return;
   // Actor-embedded items only; skip world/compendium-directory items.
   if (!item.actor) return;
-  if (!(item instanceof pf1.documents.item.ItemPF)) return;
+  if (!(item instanceof pf1.documents.ItemPF)) return;
+  // Contained items are part of their container (PF1 v12 lists them in actor.items).
+  if (item.inContainer) return;
   // Skip items that were removed as part of the actor's own deletion.
   if (actorsBeingDeleted.has(item.actor.id)) return;
 
-  item
-    .executeScriptCalls(CATEGORY_DELETE, { options, userId }, {})
-    .catch((err) => console.error(`${MODULE_ID} | delete script call failed on "${item.name}":`, err));
+  runCategory(item, CATEGORY_DELETE, { options, userId }, {}).catch((err) => console.error(`${MODULE_ID} | delete script call failed on "${item.name}":`, err));
 });
 
 })();

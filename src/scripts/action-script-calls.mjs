@@ -1,5 +1,5 @@
 /*
- * Action-Scoped Script Calls
+ * Action-Scoped Script Calls, and the category runner every file here uses
  *
  * Repeats a subset of the script call categories on each action's sheet (Misc
  * tab, at the bottom). Scripts entered there only fire when *that* action is
@@ -7,21 +7,27 @@
  *
  *  - Pre-Activate -> pf1PreAttackDialog  (before the dialog opens)
  *  - Pre-Use      -> pf1PostAttackDialog (after the dialog closes)
- *  - Use          -> ActionUse.executeScriptCalls("use")
- *  - Post-Use     -> ActionUse.executeScriptCalls("postUse")
+ *  - Use          -> ActionUse#executeScriptCalls("use")
+ *  - Per Use      -> once per attack row, after Use
+ *  - Post-Use     -> ActionUse#executeScriptCalls("postUse")
  *
- * Storage: these are ordinary `ItemScriptCall`s living in the parent item's
+ * Storage: these are ordinary script calls in the parent item's
  * `system.scriptCalls`, tagged with a synthetic category of the form
  * `action:<actionId>:<category>`. Actions are data models with a closed schema
  * and no flags field, so there is nowhere on the action itself to put them.
- * Because the synthetic category is never registered with
- * `pf1.registry.scriptCalls`, the item sheet's own Script Calls section ignores
- * them — they show up only on the action that owns them.
+ * The synthetic category is never registered, so PF1 would list these under
+ * "Invalid category" on the item sheet; script-calls.mjs takes them out there,
+ * and the script editor guard below keeps the editor from moving them.
  */
 
+import { keepIds } from "../common/migration/keep-ids.mjs";
+import { registerSheetSection } from "../common/sheet/inject.mjs";
 import { collapseActionScriptCalls } from "./script-calls-collapse.mjs";
 
 const MODULE_ID = "pf1-new-script-hooks";
+
+// Our script categories name actions by id: PF1 v12 must keep the ids when it converts v11 data.
+Hooks.once("init", keepIds);
 
 /** Category prefix marking a script call as belonging to a single action. */
 const SCOPE_PREFIX = "action:";
@@ -81,17 +87,59 @@ export const scopedCategory = (actionId, category) => `${SCOPE_PREFIX}${actionId
  */
 export const scopePrefix = (actionId) => `${SCOPE_PREFIX}${actionId}:`;
 
+/** Is this stored category an action-scoped one? */
+export const isScopedCategory = (category) => typeof category === "string" && category.startsWith(SCOPE_PREFIX);
+
+/** `action:<id>:<category>` -> `<category>`, or null when it is not scoped. */
+const baseCategory = (stored) => (isScopedCategory(stored) ? stored.slice(stored.lastIndexOf(":") + 1) : null);
+
 /* -------------------------------------------- */
 /*  Execution                                   */
 /* -------------------------------------------- */
 
 /**
+ * Run one category of an item's script calls.
+ *
+ * PF1's own runner (`ItemPF#_executeScriptCalls`) is internal, and it sets
+ * `shared.item ??= item`, so a `shared` handed across several items gives every
+ * script the first one. This runs on the public `ScriptCall#execute` with the
+ * same rules (priority order, a `reject` stops a cancelable category, a throw
+ * propagates) and passes `item` and `actor` explicitly.
+ *
+ * @param {ItemPF} item - Item owning the script calls
+ * @param {string} category - Registered category id (decides `cancelable`, and is what scripts see)
+ * @param {object} [extraParams={}] - Extra variables for the script scope
+ * @param {object} [shared={}] - Shared data object
+ * @param {string} [stored=category] - Category the scripts are stored under
+ * @returns {Promise<object>} - The shared object
+ */
+export async function runCategory(item, category, extraParams = {}, shared = {}, stored = category, { onError } = {}) {
+  if (!item) return shared;
+  const scripts = [...(item.scriptCalls ?? [])]
+    .filter((sc) => sc.category === stored)
+    .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+  if (!scripts.length) return shared;
+
+  const cancelable = pf1.registry.scriptCalls.get(category)?.cancelable === true;
+  shared.category = category;
+  for (const sc of scripts) {
+    try {
+      await sc.execute(shared, { item, actor: item.actor ?? null, ...extraParams });
+    } catch (error) {
+      console.error(`${MODULE_ID} | Script call "${sc.name}" failed in "${stored}" on ${item.name} [${item.uuid}]\n`, error);
+      if (!onError) throw new Error(`Error occurred while executing a "${category}" script call`, { cause: error });
+      onError(sc, error);
+    }
+    if (cancelable && shared.reject) break;
+  }
+  return shared;
+}
+
+/**
  * Execute the action-scoped script calls of one category.
  *
- * Mirrors `ItemPF.executeScriptCalls`, but stamps `shared.category` with the
- * plain category (not the synthetic one) so scripts see the same value they
- * would in an item-level list, and rethrows so a failing script cancels the
- * action just as PF1 does.
+ * Scripts see the plain category in `shared.category` (as in an item-level
+ * list) and `shared.actionScoped === true` while they run.
  *
  * @param {ItemPF} item - Item owning the script calls
  * @param {string} actionId - Action being used
@@ -102,24 +150,12 @@ export const scopePrefix = (actionId) => `${SCOPE_PREFIX}${actionId}:`;
  */
 export async function runActionScriptCalls(item, actionId, category, shared = {}, extraParams = {}) {
   if (!item || !actionId || !CATEGORY_IDS.has(category)) return shared;
-
-  const stored = scopedCategory(actionId, category);
-  const scripts = item.scriptCalls?.filter((sc) => sc.category === stored) ?? [];
-  if (!scripts.length) return shared;
-
-  shared.category = category;
   shared.actionScoped = true;
-
   try {
-    for (const sc of scripts) await sc.execute(shared, extraParams);
-  } catch (error) {
-    console.error(`${MODULE_ID} | Action script call execution failed\n`, error, item, actionId, category);
-    // Rethrow to ensure everything cancels, matching ItemPF.executeScriptCalls
-    throw new Error("Error occurred while executing an action script call", { cause: error });
+    await runCategory(item, category, extraParams, shared, scopedCategory(actionId, category));
   } finally {
     shared.actionScoped = false;
   }
-
   return shared;
 }
 
@@ -127,12 +163,11 @@ export async function runActionScriptCalls(item, actionId, category, shared = {}
 /*  Wrappers                                    */
 /* -------------------------------------------- */
 
-// Published at setup so a module resolving its own use loop — pf1-sequential-attacks
-// posts one card per attack and never reaches the `use` wrapper's row loop — can fire
-// Per Use itself. Optional on both sides: callers guard on the module being active.
+// Published at setup so a module resolving its own use loop can fire Per Use itself, and
+// astora-mod's chat buttons can run the Chat Button category.
 Hooks.once("setup", () => {
   const mod = game.modules.get(MODULE_ID);
-  if (mod) mod.api = { ...(mod.api ?? {}), runPerUse, runActionScriptCalls };
+  if (mod) mod.api = { ...(mod.api ?? {}), runPerUse, runActionScriptCalls, runCategory };
 });
 
 Hooks.once("ready", () => {
@@ -141,45 +176,49 @@ Hooks.once("ready", () => {
     return;
   }
 
-  // Use / Post-Use. Both go through the one ActionUse funnel, which knows the action.
+  // Use / Post-Use. Both go through the one public ActionUse funnel, which knows the action.
   libWrapper.register(
     MODULE_ID,
-    "pf1.actionUse.ActionUse.prototype.executeScriptCalls",
+    "pf1.components.ActionUse.prototype.executeScriptCalls",
     actionUseScriptCallsWrapper,
-    "WRAPPER"
-  );
-
-  // Housekeeping: a deleted action's scripts would otherwise linger unreachable,
-  // and a duplicated action would silently lose them.
-  libWrapper.register(MODULE_ID, "pf1.components.ItemAction.prototype.delete", actionDeleteWrapper, "WRAPPER");
-  libWrapper.register(
-    MODULE_ID,
-    "pf1.applications.item.ItemSheetPF.prototype._onActionControl",
-    actionControlWrapper,
     "WRAPPER"
   );
 });
 
 /**
- * Run this action's own `use` / `postUse` scripts after the item-level ones.
+ * Run this action's own `use` / `postUse` scripts after the item-level ones,
+ * then Per Use once per attack row.
+ *
+ * pf1-sequential-attacks rolls each attack as a use of its own. There `use` runs
+ * on the action's first roll only and `postUse` once the sequence is over, while
+ * Per Use still runs for every attack, counted across the whole sequence.
+ *
+ * Fires `pf1ScriptCallsRun(actionUse, category)` once the item's and the action's
+ * scripts of the category have run, before Per Use.
  *
  * @this {ActionUse}
  * @param {Function} wrapped - Wrapped function
- * @param {string} [category] - Script call category
+ * @param {"use"|"postUse"} category - Script call category (required by PF1 v12)
+ * @param {...*} args - Remaining arguments
  * @returns {Promise<*>} - Wrapped result
  */
-async function actionUseScriptCallsWrapper(wrapped, category = "use") {
-  const result = await wrapped(category);
+async function actionUseScriptCallsWrapper(wrapped, category, ...args) {
+  const result = await wrapped(category, ...args);
 
   if (category !== "use" && category !== "postUse") return result;
 
   const shared = this.shared;
 
   // An item-level `use` script already cancelled; don't pile on.
-  if (category === "use" && shared?.scriptData?.reject) return result;
+  if (category === "use" && shared.reject) return result;
+
+  const step = shared.useOptions.sequentialAttacks?.step ? shared.useOptions.sequentialAttacks : null;
+  if (category === "postUse" && step && !step.ending) return result;
 
   try {
-    await runActionScriptCalls(this.item, this.action?.id, category, shared);
+    if (!step || category === "postUse" || step.first) {
+      await runActionScriptCalls(this.item, this.action?.id, category, shared);
+    }
   } catch (err) {
     // `use` aborts the action (PF1 lets the throw propagate); `postUse` runs
     // after the card is posted, so swallowing keeps the rest of the flow intact.
@@ -187,17 +226,16 @@ async function actionUseScriptCallsWrapper(wrapped, category = "use") {
     console.error(`${MODULE_ID} | Post-Use action script call failed:`, err);
   }
 
-  // ActionUse sets shared.scriptData = shared, so anything the scripts wrote
-  // (reject, hideChat, ...) is already visible without reassigning it here.
+  Hooks.callAll("pf1ScriptCallsRun", this, category);
 
   // Per Use rides the `use` pass: by here the chat attacks exist, their effect
   // notes and the card's footnotes are in, and the `use` scripts have had their
-  // say. Sequential mode never reaches this with rows built — it drives runPerUse
-  // itself, once per card — so the loop simply finds nothing and does not fire twice.
-  if (category === "use" && !shared?.reject) {
-    const rows = shared?.chatAttacks ?? [];
+  // say.
+  if (category === "use" && !shared.reject) {
+    const rows = shared.chatAttacks ?? [];
+    const { index = 0, total = rows.length } = (step && shared.sequentialAttack) || {};
     for (let i = 0; i < rows.length; i++) {
-      await runPerUse(this, { index: i, total: rows.length, chatAttack: rows[i] });
+      await runPerUse(this, { index: index + i, total, chatAttack: rows[i], sequential: !!step });
       if (shared.reject) break;
     }
   }
@@ -212,14 +250,13 @@ async function actionUseScriptCallsWrapper(wrapped, category = "use") {
 /**
  * Run the Per Use scripts for one attack or use on a card.
  *
- * Called once per row: by the `use` wrapper above for an ordinary card, and by
- * pf1-sequential-attacks (through `game.modules.get(MODULE_ID).api.runPerUse`)
- * for each card of a sequence.
+ * Called once per row by the `use` wrapper above, for an ordinary card and for
+ * each card of a pf1-sequential-attacks sequence alike.
  *
  * Unlike `use`, a throw here is logged and swallowed rather than aborting. This
- * fires *during* resolution, N times, with rows already rolled — cancelling on
+ * fires *during* resolution, N times, with rows already rolled; cancelling on
  * the third of five would leave a half-resolved action. `shared.reject` is the
- * deliberate way to stop, and it is honoured between rows.
+ * deliberate way to stop, and it is honored between rows.
  *
  * @param {ActionUse} actionUse - The in-flight use.
  * @param {object} context - Row context.
@@ -239,7 +276,7 @@ export async function runPerUse(actionUse, { index = 0, total = 1, chatAttack = 
   shared.use = use;
 
   try {
-    await item.executeScriptCalls(CATEGORY_PER_USE, { use }, shared);
+    await runCategory(item, CATEGORY_PER_USE, { use }, shared);
     if (!shared.reject) {
       await runActionScriptCalls(item, actionUse.action?.id, CATEGORY_PER_USE, shared, { use });
     }
@@ -251,129 +288,172 @@ export async function runPerUse(actionUse, { index = 0, total = 1, chatAttack = 
   }
 }
 
-/**
- * Strip an action's scoped script calls when the action itself is deleted.
- *
- * @this {ItemAction}
- * @param {Function} wrapped - Wrapped function
- * @param {...*} args - Wrapped arguments
- * @returns {Promise<*>} - Wrapped result
- */
-async function actionDeleteWrapper(wrapped, ...args) {
-  const item = this.item;
-  const prefix = scopePrefix(this.id);
-
-  const result = await wrapped(...args);
-
-  try {
-    const raw = item?.toObject().system.scriptCalls ?? [];
-    const kept = raw.filter((sc) => !sc.category?.startsWith(prefix));
-    if (kept.length !== raw.length) await item.update({ "system.scriptCalls": kept });
-  } catch (err) {
-    console.error(`${MODULE_ID} | Failed to clean up script calls of a deleted action:`, err);
-  }
-
-  return result;
-}
+/* -------------------------------------------- */
+/*  Housekeeping: deleted and duplicated actions */
+/* -------------------------------------------- */
 
 /**
- * Carry scoped script calls across to the copy when an action is duplicated.
+ * Item uuid -> source action id, set only while PF1's Duplicate Action handler
+ * runs. The handler's own update is the one that adds the copy.
  *
- * PF1 duplicates inline in `_onActionControl` with no hook of its own, so the
- * new action is identified by diffing action ids around the call.
- *
- * @this {ItemSheetPF}
- * @param {Function} wrapped - Wrapped function
- * @param {Event} event - Triggering event
- * @param {...*} args - Remaining arguments
- * @returns {Promise<*>} - Wrapped result
+ * @type {Map<string, string>}
  */
-async function actionControlWrapper(wrapped, event, ...args) {
-  const a = event?.currentTarget;
-  const isDuplicate = a?.classList?.contains("duplicate-action");
-  // currentTarget is only valid during dispatch, so read everything up front.
-  const sourceId = isDuplicate ? a.closest(".item[data-action-id]")?.dataset.actionId : null;
-  const priorIds = sourceId ? new Set(this.item.actions.map((action) => action.id)) : null;
+const duplicating = new Map();
 
-  const result = await wrapped(event, ...args);
-
-  if (!sourceId) return result;
-
-  try {
-    const newId = this.item.actions.find((action) => !priorIds.has(action.id))?.id;
-    if (!newId) return result;
-
-    const sourcePrefix = scopePrefix(sourceId);
-    const raw = this.item.toObject().system.scriptCalls ?? [];
-    const copies = raw
-      .filter((sc) => sc.category?.startsWith(sourcePrefix))
-      .map((sc) => ({
-        ...sc,
-        _id: foundry.utils.randomID(8),
-        category: scopedCategory(newId, sc.category.slice(sourcePrefix.length)),
-      }));
-
-    if (copies.length) await this.item.update({ "system.scriptCalls": [...raw, ...copies] });
-  } catch (err) {
-    console.error(`${MODULE_ID} | Failed to copy script calls to a duplicated action:`, err);
+/**
+ * PF1's sheet actions are a static table read when the window is built, so a
+ * wrap of `_onDuplicateAction` would never be called. Replace the table entry
+ * instead; it marks the item for the length of the original handler.
+ */
+Hooks.once("init", () => {
+  const actions = pf1.applications.item.abstract.ActionItemSheetPF?.DEFAULT_OPTIONS?.actions;
+  const original = actions?.duplicateAction;
+  if (typeof original !== "function") {
+    console.warn(`${MODULE_ID} | Duplicate Action handler not found; scripts will not follow duplicated actions.`);
+    return;
   }
+  actions.duplicateAction = async function duplicateActionWithScripts(event, target) {
+    const sourceId = target?.closest(".item[data-action-id]")?.dataset.actionId;
+    const uuid = this.item?.uuid;
+    if (sourceId && uuid) duplicating.set(uuid, sourceId);
+    try {
+      return await original.call(this, event, target);
+    } finally {
+      if (uuid) duplicating.delete(uuid);
+    }
+  };
+});
 
-  return result;
-}
+/**
+ * Inside the same database write as the action change:
+ *  - a deleted action takes its scoped scripts with it;
+ *  - a duplicated action (see above) gets copies of its source's scripts.
+ */
+Hooks.on("preUpdateItem", (item, changes) => {
+  try {
+    const actions = foundry.utils.getProperty(changes, "system.actions");
+    if (!actions || typeof actions !== "object") return;
+    const scripts = [...(item.scriptCalls ?? [])];
+    if (!scripts.length) return;
+
+    const writes = {};
+    const { ForcedDeletion } = foundry.data.operators;
+
+    // Deleted: PF1 writes `{ [id]: _del }` (Action#delete).
+    for (const [id, value] of Object.entries(actions)) {
+      if (!(value instanceof ForcedDeletion)) continue;
+      const prefix = scopePrefix(id);
+      for (const sc of scripts) if (sc.category?.startsWith(prefix)) writes[sc.id] = _del;
+    }
+
+    // Duplicated: the one action id this update adds.
+    const sourceId = duplicating.get(item.uuid);
+    if (sourceId) {
+      const added = Object.keys(actions).filter((id) => !item.actions.has(id) && !(actions[id] instanceof ForcedDeletion));
+      if (added.length === 1) {
+        const prefix = scopePrefix(sourceId);
+        const taken = new Set(scripts.map((sc) => sc.id));
+        for (const sc of scripts) {
+          if (!sc.category?.startsWith(prefix)) continue;
+          const data = sc.toObject();
+          let id;
+          do id = foundry.utils.randomID(8);
+          while (taken.has(id));
+          taken.add(id);
+          writes[id] = { ...data, _id: id, category: scopedCategory(added[0], sc.category.slice(prefix.length)) };
+        }
+        duplicating.delete(item.uuid);
+      }
+    }
+
+    if (!Object.keys(writes).length) return;
+    changes.system.scriptCalls ??= {};
+    Object.assign(changes.system.scriptCalls, writes);
+  } catch (err) {
+    console.error(`${MODULE_ID} | Failed to carry action script calls through an action change:`, err);
+  }
+});
+
+/* -------------------------------------------- */
+/*  Script editor guard                         */
+/* -------------------------------------------- */
+
+/**
+ * PF1's script editor lists registered categories only and saves the select's
+ * value, so saving a scoped script would move it to the first item-level
+ * category. Give its select exactly one option: the stored category.
+ */
+Hooks.on("renderScriptEditor", (app, element) => {
+  const stored = app.scriptCall?.category;
+  const base = baseCategory(stored);
+  if (!base) return;
+  const select = element.querySelector('select[name="category"]');
+  if (!select) return;
+  const label = ACTION_CATEGORIES.find((c) => c.id === base)?.name ?? base;
+  const option = document.createElement("option");
+  option.value = stored;
+  option.selected = true;
+  option.textContent = `${label} (this action)`;
+  select.replaceChildren(option);
+});
 
 /* -------------------------------------------- */
 /*  Action sheet UI                             */
 /* -------------------------------------------- */
 
-// Registered at ready so it runs after every other module's load-time render hook,
+// Registered at ready so its hook runs after every other module's load-time render hook,
 // keeping the section below the Misc tab's other sections instead of among them.
 Hooks.once("ready", () => {
-  Hooks.on("renderItemActionSheet", (app, html) => {
-    injectActionScriptCalls(app, html).catch((err) =>
-      console.error(`${MODULE_ID} | Failed to render action script calls:`, err)
-    );
+  registerSheetSection({
+    id: `${MODULE_ID}.action-scripts`,
+    host: "action",
+    part: "misc",
+    when: (app) => !!app.action?.id && !!app.item,
+    render: (app) => buildSection(app.item, app.action.id),
+    activate: activateSection,
   });
 });
 
 /**
- * Append the script calls lists to the action sheet's Misc tab.
- *
- * @param {ItemActionSheet} app - Action sheet
- * @param {JQuery<HTMLElement>} html - Rendered sheet
+ * @param {ActionSheet} app - Action sheet
+ * @param {HTMLElement} section - The inserted section
+ * @param {{editable: boolean}} state
  */
-async function injectActionScriptCalls(app, html) {
-  const action = app?.action;
-  const item = app?.item;
-  if (!action?.id || !item) return;
+function activateSection(app, section, { editable }) {
+  // Right-click a row to open the editor, read-only sheets included
+  section.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".item.script[data-script-id]");
+    if (!row) return;
+    event.preventDefault();
+    event.stopPropagation();
+    app.item.scriptCalls?.get(row.dataset.scriptId)?.edit({ editable: app.isEditable });
+  });
 
-  const $html = html instanceof jQuery ? html : $(html);
-  const $tab = $html.find('.tab[data-tab="misc"]');
-  if (!$tab.length) return;
-  if ($tab.find(".nsh-action-script-calls").length) return; // Already injected
+  section.addEventListener("click", (event) => {
+    const control = event.target.closest("a.item-control");
+    if (!control || control.classList.contains("disabled")) return;
+    onScriptCallControl(event, control, app);
+  });
 
-  const $section = $(buildSection(item, action.id));
-  $tab.append($section);
-
-  // Right-click to open the editor / macro sheet, read-only sheets included
-  $section.on("contextmenu", ".item-list .item", (ev) => onScriptCallEdit(ev, app));
-
-  if (app.isEditable) {
-    $section.on("click", "a.item-control", (ev) => onScriptCallControl(ev, app));
-
-    // Macro drops. The action sheet's own DragDrop only covers the conditionals
-    // tab, so nothing has marked the Misc tab as a drop target — without a
-    // dragover that prevents default, the browser never fires `drop` here.
-    $section.on("dragover", ".item-list[data-category]", (ev) => ev.preventDefault());
-    $section.on("drop", ".item-list[data-category]", (ev) => onScriptCallDrop(ev, app));
+  if (editable) {
+    // Macro drops. PF1's own drop handler covers the whole window and asks for a category;
+    // a drop on one of these lists already names its category, so it stops here.
+    for (const list of section.querySelectorAll(".item-groups-list[data-category]")) {
+      list.addEventListener("dragover", (event) => event.preventDefault());
+      list.addEventListener("drop", (event) => onScriptCallDrop(event, list, app));
+    }
   } else {
-    $section.find("a.item-control").remove();
+    for (const el of section.querySelectorAll("a.item-control:not(.item-edit)")) el.remove();
   }
 
   // Last, so the count the badge carries is of what actually survived above.
-  collapseActionScriptCalls(app, $section);
+  collapseActionScriptCalls(app, section);
 }
 
 /**
+ * Same markup as PF1's item sheet list (`common-advanced-tab.hbs`), so PF1's
+ * styles apply; no `data-action`, which the action sheet would try to dispatch.
+ *
  * @param {ItemPF} item - Item owning the script calls
  * @param {string} actionId - Action id
  * @returns {string} - Section markup
@@ -384,168 +464,150 @@ function buildSection(item, actionId) {
 
   const lists = ACTION_CATEGORIES.map(({ id, name, info }) => {
     const stored = scopedCategory(actionId, id);
-    const scripts = item.scriptCalls?.filter((sc) => sc.category === stored && !sc.hide) ?? [];
+    const scripts = [...(item.scriptCalls ?? [])]
+      .filter((sc) => sc.category === stored && !sc.hide)
+      .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 
     const rows = scripts
       .map(
         (sc) => `
-      <li class="item flexrow" data-item-id="${sc.id}">
-        <div class="item-name">
-          <div class="item-image no-hover" style="background-image: url(&quot;${esc(sc.img)}&quot;)"></div>
-          <h4>${esc(sc.name)}</h4>
-        </div>
-        ${
-          isGM
-            ? `<div class="item-detail item-hidden">
-                 <a class="item-control item-hide">
-                   <span class="hidden-icon">
-                     <i class="fa-solid ${sc.hidden ? "fa-check is-visible" : "fa-times is-hidden"} fa-fw" inert></i>
-                   </span>
-                 </a>
-               </div>`
-            : ""
-        }
-        <div class="item-controls">
-          <a class="item-control item-edit" data-tooltip="PF1.EditItem"><i class="fa-solid fa-edit" inert></i></a>
+        <li class="item script flexrow" data-script-id="${esc(sc.id)}">
+          <div class="item-image no-hover" ${sc.img ? `style="background-image: url(&quot;${esc(sc.img)}&quot;)"` : ""}></div>
+          <div class="item-name"><h4>${esc(sc.name)}</h4></div>
+          <div class="item-detail item-priority">${esc(String(sc.priority ?? 0))}</div>
           ${
-            owner
-              ? `<a class="item-control item-delete" data-tooltip="PF1.DeleteItem"><i class="fa-solid fa-trash" inert></i></a>`
+            isGM
+              ? `<div class="item-detail item-hidden">
+                   <a class="item-control item-hide toggle-hidden">
+                     <i class="fa-solid ${sc.hidden ? "fa-check is-visible" : "fa-times is-hidden"} fa-fw" inert></i>
+                   </a>
+                 </div>`
               : ""
           }
-        </div>
-      </li>`
+          <div class="item-controls">
+            <a class="item-control item-edit" data-tooltip="PF1.ScriptCall.Control.Edit"><i class="fa-solid fa-edit fa-fw" inert></i></a>
+            ${
+              owner
+                ? `<a class="item-control item-delete" data-tooltip="PF1.ScriptCall.Control.Delete"><i class="fa-solid fa-trash" inert></i></a>`
+                : ""
+            }
+          </div>
+        </li>`
       )
       .join("");
 
     return `
-    <ol class="item-list" data-category="${esc(stored)}">
-      <li class="item-list-header flexrow">
-        <div class="item-name">
-          <i class="fa-solid fa-info fa-fw item-info" data-tooltip="${esc(info)}"></i>
-          <h3>${esc(name)}</h3>
-        </div>
-        ${
-          isGM
-            ? `<div class="item-detail item-hidden"><i class="fa-solid fa-eye-slash" data-tooltip="PF1.Hidden"></i></div>`
-            : ""
-        }
-        <div class="item-controls">
-          ${
-            owner
-              ? `<a class="item-control item-create" data-tooltip="PF1.ScriptCalls.Create"><i class="fa-solid fa-plus" inert></i></a>`
-              : ""
-          }
-        </div>
-      </li>
-      <ol class="item-list">${rows}</ol>
-    </ol>`;
+      <ol class="item-groups-list" data-category="${esc(stored)}">
+        <ol class="item-list">
+          <li class="item-list-header">
+            <i class="item-image no-hover fa-solid fa-info fa-fw item-info" data-tooltip="${esc(info)}"></i>
+            <div class="item-name"><h3>${esc(name)}</h3></div>
+            <div class="item-detail item-priority">
+              <i class="fa-solid fa-sort-numeric-down-alt" data-tooltip="PF1.Priority"></i>
+            </div>
+            ${
+              isGM
+                ? `<div class="item-detail item-hidden"><i class="fa-solid fa-eye-slash" data-tooltip="PF1.Hidden"></i></div>`
+                : ""
+            }
+            <div class="item-controls">
+              ${
+                owner
+                  ? `<a class="item-control item-create" data-kit-edit data-tooltip="PF1.ScriptCall.Control.Create"><i class="fa-solid fa-plus" inert></i></a>`
+                  : ""
+              }
+            </div>
+          </li>
+          ${rows}
+        </ol>
+      </ol>`;
   }).join("");
 
   // The body wrapper is what the collapse kit shows and hides; the hint goes
   // inside it, being no use while the section is shut.
   return `
   <div class="nsh-action-script-calls">
-    <h3 class="form-header">${esc(game.i18n.localize("PF1.ScriptCalls.Name"))}</h3>
+    <h3 class="form-header">${esc(game.i18n.localize("PF1.ScriptCall.many"))}</h3>
     <div class="nsh-collapse-body">
-      <p class="notes">Scripts here run only when this action is used, in addition to the item's own lists.</p>
+      <p class="hint">Scripts here run only when this action is used, in addition to the item's own lists.</p>
       ${lists}
     </div>
   </div>`;
 }
 
 /**
- * Create / edit / delete / hide, mirroring `ItemSheetPF._onScriptCallControl`.
+ * Create / edit / delete / hide, mirroring the item sheet's script call actions.
+ * The item update re-renders this sheet (ItemPF#render renders an item's
+ * actions on any `system` change), which rebuilds the section.
  *
- * @param {Event} event - Click event
- * @param {ItemActionSheet} app - Action sheet
+ * @param {PointerEvent} event - Click event
+ * @param {HTMLElement} control - The clicked control
+ * @param {ActionSheet} app - Action sheet
  */
-async function onScriptCallControl(event, app) {
+async function onScriptCallControl(event, control, app) {
   event.preventDefault();
   event.stopPropagation();
 
-  const a = event.currentTarget;
   const item = app.item;
-  const category = a.closest(".item-list[data-category]")?.dataset.category;
-  const script = item.scriptCalls?.get(a.closest(".item")?.dataset.itemId);
+  const category = control.closest(".item-groups-list[data-category]")?.dataset.category;
+  const script = item.scriptCalls?.get(control.closest(".item.script")?.dataset.scriptId);
 
-  // Create
-  if (a.classList.contains("item-create")) {
+  // Edit is allowed read-only, like PF1's
+  if (control.classList.contains("item-edit")) {
+    return script?.edit({ editable: app.isEditable });
+  }
+  if (!app.isEditable) return;
+
+  // Save pending action edits first
+  await app.submit();
+
+  if (control.classList.contains("item-create")) {
     if (!category) return;
-    await app._onSubmit(event, { preventRender: true }); // Save pending action edits first
-    const created = await pf1.components.ItemScriptCall.create([{ category, type: "script" }], { parent: item });
-    created?.forEach((sc) => sc.edit());
+    const created = await pf1.models.components.ScriptCall.create([{ category, type: "script" }], { parent: item });
+    for (const sc of created ?? []) sc.edit();
     return;
   }
 
   if (!script) return;
 
-  // Delete
-  if (a.classList.contains("item-delete")) {
-    await app._onSubmit(event, { preventRender: true });
-    const kept = (item.toObject().system.scriptCalls ?? []).filter((sc) => sc._id !== script.id);
-    return item.update({ "system.scriptCalls": kept });
+  if (control.classList.contains("item-delete")) {
+    const skip = pf1.utils.internal.getSkipDialog("skipDestructivePrompts", event.shiftKey);
+    const confirmed =
+      skip ||
+      (await foundry.applications.api.DialogV2.confirm({
+        window: { title: game.i18n.format("PF1.ScriptCall.Delete.Title", { script: script.name }), icon: "fa-solid fa-trash" },
+        content: `<p>${game.i18n.format("PF1.ScriptCall.Delete.Confirm", { item: esc(item.name) })}</p>`,
+        modal: true,
+      }));
+    if (confirmed) await script.delete();
+    return;
   }
-  // Edit
-  else if (a.classList.contains("item-edit")) {
-    return script.edit({ editable: app.isEditable });
-  }
-  // Toggle hidden
-  else if (a.classList.contains("item-hide")) {
-    await app._onSubmit(event, { preventRender: true });
+
+  if (control.classList.contains("item-hide")) {
     return script.update({ hidden: !script.hidden });
   }
 }
 
 /**
- * Create a macro-type script call from a dropped macro, mirroring
- * `ItemSheetPF._onScriptCallDrop`.
+ * Create a macro-type script call from a dropped macro, in the list it was dropped on.
  *
- * @param {JQuery.Event} event - Drop event
- * @param {ItemActionSheet} app - Action sheet
+ * @param {DragEvent} event - Drop event
+ * @param {HTMLElement} list - The list dropped on
+ * @param {ActionSheet} app - Action sheet
  */
-async function onScriptCallDrop(event, app) {
+async function onScriptCallDrop(event, list, app) {
+  const data = foundry.applications.ux.TextEditor.implementation.getDragEventData(event);
+  if (data?.type !== "Macro" || !data.uuid) return;
   event.preventDefault();
   event.stopPropagation();
 
-  const eventData = getDragEventData(event.originalEvent ?? event);
-  if (!eventData) return;
-
-  const { uuid, type } = eventData;
-  if (type !== "Macro" || !uuid) return;
-
-  const category = event.currentTarget?.dataset.category;
+  const category = list.dataset.category;
   if (!category) return;
 
-  await app._onSubmit(event, { preventRender: true }); // Save pending action edits first
-
-  return pf1.components.ItemScriptCall.create([{ type: "macro", value: uuid, category, name: "", img: "" }], {
+  await app.submit(); // Save pending action edits first
+  return pf1.models.components.ScriptCall.create([{ type: "macro", value: data.uuid, category }], {
     parent: app.item,
   });
-}
-
-/**
- * Right-click a row to open its editor, mirroring `ItemSheetPF._onScriptCallEdit`.
- *
- * @param {JQuery.Event} event - Context menu event
- * @param {ItemActionSheet} app - Action sheet
- */
-function onScriptCallEdit(event, app) {
-  event.preventDefault();
-  event.stopPropagation();
-
-  const script = app.item.scriptCalls?.get(event.currentTarget?.dataset.itemId);
-  script?.edit({ editable: app.isEditable });
-}
-
-/**
- * `TextEditor` is a deprecated global in v13; prefer the namespaced version.
- *
- * @param {DragEvent} event - Native drag event
- * @returns {object|null} - Parsed drag data
- */
-function getDragEventData(event) {
-  const cls = foundry.applications?.ux?.TextEditor?.implementation ?? globalThis.TextEditor;
-  return cls?.getDragEventData(event) ?? null;
 }
 
 /**
@@ -553,5 +615,5 @@ function getDragEventData(event) {
  * @returns {string} - HTML-escaped string
  */
 function esc(value) {
-  return Handlebars.escapeExpression(value ?? "");
+  return foundry.utils.escapeHTML(String(value ?? ""));
 }

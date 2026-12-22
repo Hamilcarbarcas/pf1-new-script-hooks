@@ -1,8 +1,8 @@
 /*
  * Collapsible Script Calls sections
  *
- * Both script-call sections — PF1's own on the item sheet's Advanced tab, and
- * the action-scoped one this module appends to the action sheet's Misc tab —
+ * Both script-call sections (PF1's own on the item sheet's Advanced tab, and
+ * the action-scoped one this module appends to the action sheet's Misc tab)
  * are tall, and the great majority of items and actions put nothing in either.
  * They get the house treatment: the `h3.form-header` is the toggle, a topical
  * icon paired with the title is the state cue, a badge on the right carries the
@@ -11,7 +11,7 @@
  *
  * The mechanism is the vendored sheet kit (`src/common/sheet/collapse.mjs`),
  * the same copy every other module here uses. Nothing is written to the
- * document — opening an item to look at it must write nothing.
+ * document: opening an item to look at it must write nothing.
  *
  * Note that the item-sheet section is *core's*, not one this module injected.
  * Collapsing it is the point: it sits on the Advanced tab alongside the
@@ -43,7 +43,7 @@ const ICON_CLASS = "nsh-collapse-icon";
  * @param {HTMLElement} root - Section root
  * @returns {number} - Rows displayed
  */
-const countScripts = (root) => root.querySelectorAll(".item-list .item[data-item-id]").length;
+const countScripts = (root) => root.querySelectorAll(".item.script[data-script-id]").length;
 
 /**
  * Wrap everything after the header in a single element, which is what the
@@ -68,9 +68,10 @@ function wrapBody(root, header) {
  *
  * It has to be the *first* child: the kit sizes `> i:first-child` to a fixed
  * 1.25em box so that every section title on the tab starts at the same x, and
- * an icon placed after core's help-browser link would miss that rule and sit a
- * few pixels out from its neighbours — which is the one thing this is for.
- * Core's help link keeps its place, just to the icon's right.
+ * an icon placed after PF1's help-browser link would miss that rule and sit a
+ * few pixels out from its neighbors, which is the one thing this is for.
+ * PF1's help link keeps its place, just to the icon's right. The header's `+`
+ * button stays usable while collapsed: the kit ignores clicks on links.
  *
  * @param {HTMLElement} header - The section header
  */
@@ -86,7 +87,7 @@ function addIcon(header) {
 /**
  * Make one script-calls section collapsible.
  *
- * @param {Application} app - The sheet the section lives on
+ * @param {ApplicationV2} app - The sheet the section lives on
  * @param {HTMLElement} root - Section root
  * @param {object} opts
  * @param {string} opts.marker - De-dup class, this feature's own
@@ -120,12 +121,14 @@ function collapseSection(app, root, { marker, key }) {
 /**
  * The item sheet's own Script Calls section, on the Advanced tab.
  *
- * `renderItemSheetPF` also covers container sheets, whose own close hook the
- * kit already listens for.
+ * `renderItemSheetPF` fires for every item sheet class. The section lives in
+ * the `advanced` part, which PF1 rebuilds whole, so a render of any other part
+ * leaves the collapsed section as it was.
  */
-Hooks.on("renderItemSheetPF", (app, html) => {
+Hooks.on("renderItemSheetPF", (app, element, context, options) => {
   try {
-    const root = (html instanceof jQuery ? html[0] : html)?.querySelector("div.script-calls");
+    if (!options.parts?.includes("advanced")) return;
+    const root = element.querySelector('[data-application-part="advanced"] div.script-calls');
     if (!root) return;
 
     const header = root.querySelector("h3.form-header");
@@ -141,13 +144,12 @@ Hooks.on("renderItemSheetPF", (app, html) => {
  * The action-scoped section, built by action-script-calls.mjs. Called from
  * there rather than off a hook, so it runs after the section exists.
  *
- * @param {Application} app - Action sheet
- * @param {HTMLElement|JQuery} section - The injected section
+ * @param {ApplicationV2} app - Action sheet
+ * @param {HTMLElement} section - The injected section
  */
 export function collapseActionScriptCalls(app, section) {
   try {
-    const root = section instanceof jQuery ? section[0] : section;
-    collapseSection(app, root, { marker: ACTION_MARKER, key: "actionScriptCalls" });
+    collapseSection(app, section, { marker: ACTION_MARKER, key: "actionScriptCalls" });
   } catch (err) {
     console.error(`${MODULE_ID} | Failed to collapse the action Script Calls section:`, err);
   }

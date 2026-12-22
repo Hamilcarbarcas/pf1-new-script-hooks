@@ -4,7 +4,8 @@
  * Registers the `chatButton` script call category.
  *
  * Unlike every other category here, nothing in this module fires it. It is a
- * hook point that astora-mod's Action Buttons dispatches into when a chat-card
+ * hook point that astora-mod's Action Buttons dispatches into, through this
+ * module's `api.runCategory(item, "chatButton", extra, shared)`, when a chat-card
  * button of type "script-call" is pressed. The category exists so the list is
  * editable on the item sheet — a script call has to be a registered category to
  * appear there at all.
@@ -52,7 +53,7 @@ const ITEM_TYPES = [
 /** Is the module that presses these buttons installed and on? */
 const astoraActive = () => game.modules.get(ASTORA_ID)?.active === true;
 
-Hooks.on("pf1RegisterScriptCalls", (registry) => {
+Hooks.on("pf1.register.ScriptCalls", (registry) => {
   if (!astoraActive()) return;
 
   try {
@@ -65,7 +66,7 @@ Hooks.on("pf1RegisterScriptCalls", (registry) => {
         + "`shared.remove` to control whether the button survives. Requires astora-mod.",
     });
   } catch (err) {
-    console.warn(`${MODULE_ID} | Chat Button script call category already registered.`);
+    console.warn(`${MODULE_ID} | Chat Button script call category not registered:`, err);
   }
 });
 

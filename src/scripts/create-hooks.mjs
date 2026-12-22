@@ -27,6 +27,8 @@
  * That is rare; guard inside the script if it matters for your use case.
  */
 
+import { runCategory } from "./action-script-calls.mjs";
+
 (() => {
 "use strict";
 
@@ -55,13 +57,13 @@ Hooks.on("createItem", (item, options, userId) => {
   if (game.user.id !== userId) return;
   // Actor-embedded items only; skip world/compendium-directory items.
   if (!item.actor) return;
-  if (!(item instanceof pf1.documents.item.ItemPF)) return;
+  if (!(item instanceof pf1.documents.ItemPF)) return;
+  // Contained items are part of their container (PF1 v12 lists them in actor.items).
+  if (item.inContainer) return;
   // Skip items that arrived as part of the actor's own creation/import.
   if (actorsBeingCreated.has(item.actor.id)) return;
 
-  item
-    .executeScriptCalls(CATEGORY_CREATE, { options, userId }, {})
-    .catch((err) => console.error(`${MODULE_ID} | create script call failed on "${item.name}":`, err));
+  runCategory(item, CATEGORY_CREATE, { options, userId }, {}).catch((err) => console.error(`${MODULE_ID} | create script call failed on "${item.name}":`, err));
 });
 
 })();

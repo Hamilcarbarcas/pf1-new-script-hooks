@@ -2,10 +2,46 @@
 
 ## [Unreleased]
 
+### Changed: Foundry v14 and PF1 v12 (breaking for script authors)
+- **Requires Foundry v14 and PF1 v12.0.** The last v13 release keeps working on v13.
+- **`formData` is now `config`.** `pf1AttackDialogResolved` and `pf1PostAttackDialog` pass
+  `actionUse.shared.config` as their second argument, the live set of options PF1 applies. Its keys
+  are camelCase: `powerAttack`, `primaryAttack`, `haste`, `rapidShot`, `areaTemplate`,
+  `attackBonus`, `damageBonus`, `dice` and so on. It is always filled, also when the dialog
+  was skipped (it used to be an empty object then). Scripts read `shared.config`; PF1 v12 keeps
+  `shared.formData` only as a deprecated alias of it.
+- **`shared.resumeForm` is now `shared.resumeConfig`**, a copy of a previous use's `shared.config`,
+  set from `pf1.action.init` at the latest. It is applied before PF1 builds the attacks.
+- **`shared.hideChat = true` is now `shared.chatMessage = false`** (PF1 v12's name).
+- **A Pre-Activate or Pre-Use script that throws now cancels** the use, with a message to the user.
+  Before, the error was logged and the use went on. This matches what PF1 v12 does for its own
+  categories.
+- **A Pre-Toggle script that throws now shows a message.** The toggle still goes on.
+- **Pre-Activate and Pre-Use mark `shared.skipDialog` on a use that skips the dialog anyway.** A
+  Pre-Activate script can set it to `false` to show the dialog after all.
+- **Items inside containers no longer fire** Turn Start, Turn End, Rest End, Create or Delete. PF1 v12
+  lists contained items among the actor's items.
+- **Sequential attacks:** pf1-sequential-attacks now rolls each attack as a use of its own. Per Use
+  still counts across the whole sequence, an action's own Use scripts run on its first roll only, its
+  Post-Use scripts once at the end, and Pre-Activate and Pre-Use once, with the dialog.
+- **`pf1ScriptCallsRun(actionUse, category)`** hook: the item's and the action's scripts of a category
+  have run, and Per Use has not.
+- **Other modules run a category through `api.runCategory(item, category, extra, shared)`** (for example
+  astora-mod's chat buttons). It passes `item` and `actor` explicitly, so a `shared` object handed
+  across several items no longer gives every script the first item.
+
+### Fixed (on v14)
+- **An action's own scripts stay on their action** when PF1 v12 converts v11 items. Have this module
+  on the first time the world loads on v12.
+- **Action-scoped scripts no longer show under "Invalid category"** on the item sheet.
+- **Saving an action-scoped script in PF1's script editor keeps it on its action.** The editor's
+  category list offers only that action's list.
+- **A duplicated or deleted action's scripts are copied or removed in the same save** as the action.
+
 ### Added
 - **Per Use (`perUse`)** script call category, item-level and action-scoped. Fires **once per attack or use on the card** instead of once per action: four iteratives fire it four times, an action repeating itself without attack rolls fires it once per use, and an action that resolves once fires it once — so one script covers every case. In scope alongside the usual variables is `use` = `{ index, total, chatAttack, sequential }`.
   It rides the existing `use` pass rather than taking a libWrapper of its own — by then the rows are rolled, their effect notes are in and the footnotes are built, and `ActionUse.executeScriptCalls` is already wrapped here, so no second registration was needed. **Errors are logged, not rethrown**, diverging from `use` on purpose: this category fires repeatedly *during* resolution with rolls already made, and aborting on the third of five would leave a half-resolved action. `shared.reject` is the deliberate exit and is honoured between rows.
-  Published as `game.modules.get("pf1-new-script-hooks").api.runPerUse(actionUse, { index, total, chatAttack, sequential })` for modules that resolve their own use loop and never reach the row pass — pf1-sequential-attacks posts a card per attack and drives the category itself, so `use.index` runs 0..n-1 identically whether attacks resolve together or one at a time. Optional on both sides; neither module requires the other.
+  Published as `game.modules.get("pf1-new-script-hooks").api.runPerUse(actionUse, { index, total, chatAttack, sequential })` for modules that resolve their own use loop and never reach the row pass.
   In the item sheet Script Calls list it is ordered immediately before Post-Use, next to the category it splits.
 - **`pf1AttackDialogResolved(actionUse, formData, promises)`** hook. Fires once the attack dialog's options are known — after the dialog closes, or with the empty form when it is skipped — and before `pf1PostAttackDialog` and Pre-Use. Setting `shared.reject` there aborts the action exactly as the dialog's close button does: no Pre-Use, no charge deduction, no card. It is the one point where a use's options are chosen but nothing has been spent or rolled, which is where a module that defers a use to a later turn needs to split it.
 - **`shared.resumeForm`** — resume a use whose options were chosen earlier. Set it before the dialog would open (from `pf1CreateActionUse`) and the wrapper skips `pf1PreAttackDialog`, the dialog and `pf1AttackDialogResolved`, then fires `pf1PostAttackDialog` with a copy of the stored form. Pre-Activate does not run a second time; Pre-Use does. The form is copied because `alterRollData` fills defaults into whatever it is given.

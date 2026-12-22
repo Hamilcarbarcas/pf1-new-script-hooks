@@ -17,6 +17,8 @@
  * wants to clean up after an interrupted camp can.
  */
 
+import { runCategory } from "./action-script-calls.mjs";
+
 (() => {
 "use strict";
 
@@ -44,7 +46,7 @@ const astoraActive = () => game.modules.get(ASTORA_ID)?.active === true;
 
 // ---- Register the category ---- //
 
-Hooks.on("pf1RegisterScriptCalls", (registry) => {
+Hooks.on("pf1.register.ScriptCalls", (registry) => {
   if (!astoraActive()) return;
 
   try {
@@ -56,7 +58,7 @@ Hooks.on("pf1RegisterScriptCalls", (registry) => {
         + "completed; `rest.type` is short, long or bed. Requires astora-mod.",
     });
   } catch (err) {
-    console.warn(`${MODULE_ID} | Rest End script call category already registered.`);
+    console.warn(`${MODULE_ID} | Rest End script call category not registered:`, err);
   }
 });
 
@@ -83,7 +85,7 @@ Hooks.once("ready", () => {
  * astora-mod fires its hook on every client, so this has to pick one or the
  * scripts run once per connected user. `activeOwner.isSelf` is the same gate
  * combat-hooks uses: exactly one client per actor, and the one with the right
- * permissions to write to it — the owning player when they are online, the GM
+ * permissions to write to it: the owning player when they are online, the GM
  * otherwise.
  *
  * A failing script is logged and the next actor still runs. Unlike a use, there
@@ -103,9 +105,9 @@ async function onRestEnded(rest = {}) {
     const extraParams = { rest };
 
     for (const item of actor.items) {
-      if (!item.isActive) continue;
+      if (!item.isActive || item.inContainer) continue;
       try {
-        await item.executeScriptCalls(CATEGORY_REST_END, extraParams, shared);
+        await runCategory(item, CATEGORY_REST_END, extraParams, shared);
       } catch (err) {
         console.error(`${MODULE_ID} | restEnd script call failed on "${item.name}":`, err);
       }

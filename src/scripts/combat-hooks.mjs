@@ -9,7 +9,19 @@
  *
  * Runs on the same user as PF1's own processing (actor.activeOwner.isSelf),
  * so GM/player ownership is handled correctly with no double-execution.
+ *
+ * Both methods are internal. Core's public `combatTurnChange` hook fires before
+ * PF1's expiry and recharge on a player's client, so scripts would see stale
+ * charges and buffs there; the wraps stay.
+ *
+ * Order at a turn start (PF1 v12): PF1's turn start (expiry, recharge), then
+ * these scripts, then buffs that end at this initiative count. A Turn Start
+ * script still sees those buffs as active.
+ *
+ * Items inside containers are skipped: PF1 v12 lists them in actor.items.
  */
+
+import { runCategory } from "./action-script-calls.mjs";
 
 (() => {
 "use strict";
@@ -54,9 +66,9 @@ async function processTurnStartWrapper(wrapped, changed, context) {
   const extraParams = { combat, combatant, turn: this.turn, round: this.round };
 
   for (const item of actor.items) {
-    if (!item.isActive) continue;
+    if (!item.isActive || item.inContainer) continue;
     try {
-      await item.executeScriptCalls(CATEGORY_TURN_START, extraParams, shared);
+      await runCategory(item, CATEGORY_TURN_START, extraParams, shared);
     } catch (err) {
       console.error(`${MODULE_ID} | turnStart script call failed on "${item.name}":`, err);
     }
@@ -77,9 +89,9 @@ async function processEndTurnWrapper(wrapped, originTime = {}, context = {}) {
   const extraParams = { combat, combatant, turn, round };
 
   for (const item of actor.items) {
-    if (!item.isActive) continue;
+    if (!item.isActive || item.inContainer) continue;
     try {
-      await item.executeScriptCalls(CATEGORY_TURN_END, extraParams, shared);
+      await runCategory(item, CATEGORY_TURN_END, extraParams, shared);
     } catch (err) {
       console.error(`${MODULE_ID} | turnEnd script call failed on "${item.name}":`, err);
     }
