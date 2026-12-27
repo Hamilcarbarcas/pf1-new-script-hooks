@@ -55,11 +55,14 @@ async function preUpdateWrapper(wrapped, changed, context, user) {
   const reason = context.pf1?.reason ?? null;
   const shared = {};
 
-  // runCategory logs the error itself.
-  const onError = (sc) => ui.notifications.error(
-    `${item.name}: the Pre-Toggle script "${sc.name}" failed. The buff was still toggled unless a script cancelled it. See the console (F12).`
-  );
-  await runCategory(item, CATEGORY_PRE_TOGGLE, { state: newState, reason }, shared, CATEGORY_PRE_TOGGLE, { onError });
+  try {
+    await runCategory(item, CATEGORY_PRE_TOGGLE, { state: newState, reason }, shared);
+  } catch (err) {
+    console.error(`${MODULE_ID} | preToggle script call failed on "${item.name}":`, err);
+    ui.notifications.error(
+      `${item.name}: a Pre-Toggle script failed. The buff was still toggled unless a script cancelled it. See the console (F12).`
+    );
+  }
 
   if (shared.reject) return false;
   return result;

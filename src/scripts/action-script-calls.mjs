@@ -100,11 +100,15 @@ const baseCategory = (stored) => (isScopedCategory(stored) ? stored.slice(stored
 /**
  * Run one category of an item's script calls.
  *
- * PF1's own runner (`ItemPF#_executeScriptCalls`) is internal, and it sets
- * `shared.item ??= item`, so a `shared` handed across several items gives every
- * script the first one. This runs on the public `ScriptCall#execute` with the
- * same rules (priority order, a `reject` stops a cancelable category, a throw
- * propagates) and passes `item` and `actor` explicitly.
+ * A registered category goes through PF1's `ItemPF#_executeScriptCalls`: internal,
+ * but it is where ckl-roll-bonuses adds the scripts its Script Call bonus grants
+ * from other items. Reading `item.scriptCalls` here would miss those. PF1 sets
+ * `shared.item ??= item`, so `item` and `actor` are passed explicitly, and a
+ * `shared` handed across several items does not give every script the first one.
+ *
+ * Action-scoped scripts sit under an unregistered category, which PF1's runner
+ * refuses, so they run here on `ScriptCall#execute` with the same rules (priority
+ * order, a `reject` stops a cancelable category, a throw propagates).
  *
  * @param {ItemPF} item - Item owning the script calls
  * @param {string} category - Registered category id (decides `cancelable`, and is what scripts see)
@@ -113,8 +117,15 @@ const baseCategory = (stored) => (isScopedCategory(stored) ? stored.slice(stored
  * @param {string} [stored=category] - Category the scripts are stored under
  * @returns {Promise<object>} - The shared object
  */
-export async function runCategory(item, category, extraParams = {}, shared = {}, stored = category, { onError } = {}) {
+export async function runCategory(item, category, extraParams = {}, shared = {}, stored = category) {
   if (!item) return shared;
+  const scope = { item, actor: item.actor ?? null, ...extraParams };
+
+  if (stored === category) {
+    await item._executeScriptCalls(category, scope, shared);
+    return shared;
+  }
+
   const scripts = [...(item.scriptCalls ?? [])]
     .filter((sc) => sc.category === stored)
     .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
@@ -124,11 +135,10 @@ export async function runCategory(item, category, extraParams = {}, shared = {},
   shared.category = category;
   for (const sc of scripts) {
     try {
-      await sc.execute(shared, { item, actor: item.actor ?? null, ...extraParams });
+      await sc.execute(shared, scope);
     } catch (error) {
       console.error(`${MODULE_ID} | Script call "${sc.name}" failed in "${stored}" on ${item.name} [${item.uuid}]\n`, error);
-      if (!onError) throw new Error(`Error occurred while executing a "${category}" script call`, { cause: error });
-      onError(sc, error);
+      throw new Error(`Error occurred while executing a "${category}" script call`, { cause: error });
     }
     if (cancelable && shared.reject) break;
   }

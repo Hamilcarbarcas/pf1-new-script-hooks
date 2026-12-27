@@ -31,6 +31,8 @@
   across several items no longer gives every script the first item.
 
 ### Fixed (on v14)
+- **Scripts granted by Roll Bonuses' Script Call bonus run again** in this module's categories
+  (Pre-Activate, Pre-Use, Per Use, Pre-Toggle, Turn Start and the rest). Only an item's own scripts did.
 - **An action's own scripts stay on their action** when PF1 v12 converts v11 items. Have this module
   on the first time the world loads on v12.
 - **Action-scoped scripts no longer show under "Invalid category"** on the item sheet.
