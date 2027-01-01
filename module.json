@@ -38,6 +38,7 @@
   "esmodules": [
     "src/scripts/dialog-hooks.mjs",
     "src/scripts/script-calls.mjs",
+    "src/scripts/script-permission.mjs",
     "src/scripts/action-script-calls.mjs",
     "src/scripts/combat-hooks.mjs",
     "src/scripts/toggle-hooks.mjs",

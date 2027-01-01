@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Item scripts run for players on Foundry v14.** PF1 12.1 runs each script through a temporary macro, and v14 no longer lets a
+  macro's author run it without a permission of their own, so every item script was refused for anyone but a GM.
+
 ### Changed: Foundry v14 and PF1 v12 (breaking for script authors)
 - **Requires Foundry v14 and PF1 v12.0.** The last v13 release keeps working on v13.
 - **`formData` is now `config`.** `pf1AttackDialogResolved` and `pf1PostAttackDialog` pass

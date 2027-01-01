@@ -82,11 +82,14 @@ It runs after the Use scripts, so the attacks are rolled, their damage and effec
 
 ```js
 // One bolt per missile, at whatever that missile is aimed at.
+const target = shared.targets?.first();
+if (!token || !target) return;
+
 new Sequence()
   .effect()
     .file("jb2a.chain_lightning.primary.blue")
     .atLocation(token)
-    .stretchTo(shared.targets[0])
+    .stretchTo(target)
     .delay(use.sequential ? 0 : use.index * 250)
   .play();
 ```
